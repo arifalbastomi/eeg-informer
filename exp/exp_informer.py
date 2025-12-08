@@ -1,6 +1,6 @@
-from data.data_loader import Dataset_ETT_hour, Dataset_ETT_minute, Dataset_Custom, Dataset_Pred
+from data.data_loader import Dataset_TUSZ
 from exp.exp_basic import Exp_Basic
-from models.model import Informer, InformerStack
+from models.model import Informer, InformerStack, InformerClassification
 
 from utils.tools import EarlyStopping, adjust_learning_rate
 from utils.metrics import metric
@@ -26,6 +26,7 @@ class Exp_Informer(Exp_Basic):
         model_dict = {
             'informer':Informer,
             'informerstack':InformerStack,
+            'informer_classification':InformerClassification,
         }
         if self.args.model=='informer' or self.args.model=='informerstack':
             e_layers = self.args.e_layers if self.args.model=='informer' else self.args.s_layers
@@ -52,6 +53,25 @@ class Exp_Informer(Exp_Basic):
                 self.args.mix,
                 self.device
             ).float()
+        elif self.args.model=='informer_classification':
+            model = model_dict[self.args.model](
+                self.args.enc_in,
+                self.args.num_classes, 
+                self.args.seq_len, 
+                self.args.factor,
+                self.args.d_model, 
+                self.args.n_heads, 
+                self.args.e_layers,
+                self.args.d_ff,
+                self.args.dropout, 
+                self.args.attn,
+                self.args.embed,
+                self.args.freq,
+                self.args.activation,
+                self.args.output_attention,
+                self.args.distil,
+                self.device
+            ).float()
         
         if self.args.use_multi_gpu and self.args.use_gpu:
             model = nn.DataParallel(model, device_ids=self.args.device_ids)
@@ -61,23 +81,16 @@ class Exp_Informer(Exp_Basic):
         args = self.args
 
         data_dict = {
-            'ETTh1':Dataset_ETT_hour,
-            'ETTh2':Dataset_ETT_hour,
-            'ETTm1':Dataset_ETT_minute,
-            'ETTm2':Dataset_ETT_minute,
-            'WTH':Dataset_Custom,
-            'ECL':Dataset_Custom,
-            'Solar':Dataset_Custom,
-            'custom':Dataset_Custom,
+            'TUSZ':Dataset_TUSZ,
         }
         Data = data_dict[self.args.data]
         timeenc = 0 if args.embed!='timeF' else 1
 
         if flag == 'test':
             shuffle_flag = False; drop_last = True; batch_size = args.batch_size; freq=args.freq
-        elif flag=='pred':
-            shuffle_flag = False; drop_last = False; batch_size = 1; freq=args.detail_freq
-            Data = Dataset_Pred
+        # elif flag=='pred':
+        #     shuffle_flag = False; drop_last = False; batch_size = 1; freq=args.detail_freq
+        #     Data = Dataset_Pred
         else:
             shuffle_flag = True; drop_last = True; batch_size = args.batch_size; freq=args.freq
         data_set = Data(
@@ -88,9 +101,7 @@ class Exp_Informer(Exp_Basic):
             features=args.features,
             target=args.target,
             inverse=args.inverse,
-            timeenc=timeenc,
-            freq=freq,
-            cols=args.cols
+            n_channels=args.enc_in
         )
         print(flag, len(data_set))
         data_loader = DataLoader(
@@ -107,18 +118,28 @@ class Exp_Informer(Exp_Basic):
         return model_optim
     
     def _select_criterion(self):
-        criterion =  nn.MSELoss()
+        if self.args.task == 'classification':
+            criterion = nn.CrossEntropyLoss()
+        else:
+            criterion =  nn.MSELoss()
         return criterion
 
     def vali(self, vali_data, vali_loader, criterion):
         self.model.eval()
         total_loss = []
-        for i, (batch_x,batch_y,batch_x_mark,batch_y_mark) in enumerate(vali_loader):
+        for i, (batch_x,label,batch_x_mark) in enumerate(vali_loader):
             pred, true = self._process_one_batch(
-                vali_data, batch_x, batch_y, batch_x_mark, batch_y_mark)
-            loss = criterion(pred.detach().cpu(), true.detach().cpu())
-            total_loss.append(loss)
+                vali_data, batch_x, label, batch_x_mark, None)
+            loss = criterion(pred, true)
+            total_loss.append(loss.item())
+        
         total_loss = np.average(total_loss)
+        
+        if self.args.task == 'classification':
+             # Calculate accuracy for display if desired, 
+             # but total_loss return is expected for early stopping.
+             # We rely on CrossEntropyLoss.
+             pass
         self.model.train()
         return total_loss
 
@@ -148,12 +169,12 @@ class Exp_Informer(Exp_Basic):
             
             self.model.train()
             epoch_time = time.time()
-            for i, (batch_x,batch_y,batch_x_mark,batch_y_mark) in enumerate(train_loader):
+            for i, (batch_x,label,batch_x_mark) in enumerate(train_loader):
                 iter_count += 1
                 
                 model_optim.zero_grad()
                 pred, true = self._process_one_batch(
-                    train_data, batch_x, batch_y, batch_x_mark, batch_y_mark)
+                    train_data, batch_x, label, batch_x_mark, None)
                 loss = criterion(pred, true)
                 train_loss.append(loss.item())
                 
@@ -200,9 +221,9 @@ class Exp_Informer(Exp_Basic):
         preds = []
         trues = []
         
-        for i, (batch_x,batch_y,batch_x_mark,batch_y_mark) in enumerate(test_loader):
+        for i, (batch_x,label,batch_x_mark) in enumerate(test_loader):
             pred, true = self._process_one_batch(
-                test_data, batch_x, batch_y, batch_x_mark, batch_y_mark)
+                test_data, batch_x, label, batch_x_mark, None)
             preds.append(pred.detach().cpu().numpy())
             trues.append(true.detach().cpu().numpy())
 
@@ -218,10 +239,17 @@ class Exp_Informer(Exp_Basic):
         if not os.path.exists(folder_path):
             os.makedirs(folder_path)
 
-        mae, mse, rmse, mape, mspe = metric(preds, trues)
-        print('mse:{}, mae:{}'.format(mse, mae))
-
-        np.save(folder_path+'metrics.npy', np.array([mae, mse, rmse, mape, mspe]))
+        
+        if self.args.task == 'classification':
+            preds = np.argmax(preds, axis=2) # [B, NumClasses] -> [B]
+            accuracy = np.mean(preds == trues)
+            print('Accuracy:{}'.format(accuracy))
+            np.save(folder_path+'metrics.npy', np.array([accuracy]))
+        else:
+            mae, mse, rmse, mape, mspe = metric(preds, trues)
+            print('mse:{}, mae:{}'.format(mse, mae))
+            np.save(folder_path+'metrics.npy', np.array([mae, mse, rmse, mape, mspe]))
+            
         np.save(folder_path+'pred.npy', preds)
         np.save(folder_path+'true.npy', trues)
 
@@ -258,9 +286,14 @@ class Exp_Informer(Exp_Basic):
 
     def _process_one_batch(self, dataset_object, batch_x, batch_y, batch_x_mark, batch_y_mark):
         batch_x = batch_x.float().to(self.device)
-        batch_y = batch_y.float()
-
         batch_x_mark = batch_x_mark.float().to(self.device)
+        
+        if self.args.task == 'classification':
+             label = batch_y.long().to(self.device)
+             outputs = self.model(batch_x, batch_x_mark)
+             return outputs, label
+
+        batch_y = batch_y.float()
         batch_y_mark = batch_y_mark.float().to(self.device)
 
         # decoder input
